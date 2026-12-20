@@ -878,3 +878,76 @@ test('list_models and prompt remain compatible and reject SDK error envelopes wi
   assert.equal(errCalls.sessionDelete.length, 1);
   assert.equal(errCalls.serverClose, 1);
 });
+
+test('streaming SSE: decodes multi-byte UTF-8 split across TCP chunks without corruption', async () => {
+  const { close, baseUrl } = await startMockServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+    const raw = Buffer.from(
+      ': keepalive\n\n' +
+        'data: {"choices":[{"delta":{"content":"مرحبا 🚀"}}]}\n\n' +
+        'data: [DONE]\n\n',
+      'utf8',
+    );
+    const splitAt = raw.indexOf(0xd9) + 1;
+    res.write(raw.subarray(0, splitAt));
+    setTimeout(() => {
+      res.write(raw.subarray(splitAt));
+      res.end();
+    }, 10);
+  });
+
+  try {
+    const deltas = [];
+    const result = await sendPrompt({
+      isOptedIn: true,
+      provider: PROVIDERS.CUSTOM_OPENAI,
+      customBaseUrl: `${baseUrl}/v1`,
+      apiKey: 'sk-utf8-secret-123',
+      model: 'utf8-model',
+      prompt: 'hi',
+      stream: true,
+      onDelta: (d) => deltas.push(d),
+      allowLoopbackHttpForTest: true,
+    });
+    assert.equal(result.content, 'مرحبا 🚀');
+    assert.equal(deltas.join(''), 'مرحبا 🚀');
+  } finally {
+    await close();
+  }
+});
+
+test('streaming SSE: enforces total maxStreamMs even when server sends keepalive comments', async () => {
+  let interval = null;
+  const { close, baseUrl } = await startMockServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write(': keepalive\n\n');
+    interval = setInterval(() => {
+      if (!res.destroyed) {
+        res.write(': keepalive\n\n');
+      }
+    }, 25);
+    res.on('close', () => clearInterval(interval));
+  });
+
+  try {
+    await assert.rejects(
+      () =>
+        sendPrompt({
+          isOptedIn: true,
+          provider: PROVIDERS.CUSTOM_OPENAI,
+          customBaseUrl: `${baseUrl}/v1`,
+          apiKey: 'sk-keepalive-secret',
+          model: 'slowloris-model',
+          prompt: 'hi',
+          stream: true,
+          timeoutMs: 500,
+          maxStreamMs: 120,
+          allowLoopbackHttpForTest: true,
+        }),
+      (err) => err instanceof ExternalAIError && err.code === 'TIMEOUT',
+    );
+  } finally {
+    clearInterval(interval);
+    await close();
+  }
+});

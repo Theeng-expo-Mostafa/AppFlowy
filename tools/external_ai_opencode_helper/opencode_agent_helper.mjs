@@ -195,9 +195,11 @@ async function closeSdkInstance(instance) {
 }
 
 async function createIsolatedSdkHandle(sdk, { apiKey, timeoutMs }) {
-
   const trimmedKey = String(apiKey ?? '').trim();
   if (!trimmedKey) throw new ExternalAIError('MISSING_KEY', 'Enter a Go session key.');
+  if (/[\r\n]/.test(trimmedKey)) {
+    throw new ExternalAIError('MISSING_KEY', 'Session key contains invalid control characters.');
+  }
   const isolatedConfig = {
     permission: { ...DENY_ALL_PERMISSIONS },
     tools: {},
@@ -484,42 +486,111 @@ export async function handleHelperRequest(
     }
     throw new ExternalAIError('HELPER_ERROR', 'OpenCode SDK operation failed.');
   } finally {
-    if (createdSessionId && typeof handle?.client?.session?.delete === 'function') {
+    const runBoundedCleanup = async (fn, ms = 1500) => {
+      let cleanupTimer = null;
       try {
-        await handle.client.session.delete({ path: { id: createdSessionId } });
+        await Promise.race([
+          Promise.resolve().then(fn),
+          new Promise((resolve) => {
+            cleanupTimer = setTimeout(resolve, ms);
+          }),
+        ]);
       } catch {
-        // Best-effort cleanup of ephemeral session.
+        // Best-effort isolated cleanup.
+      } finally {
+        clearTimeout(cleanupTimer);
       }
+    };
+    if (createdSessionId && typeof handle?.client?.session?.delete === 'function') {
+      await runBoundedCleanup(() =>
+        handle.client.session.delete({ path: { id: createdSessionId } }),
+      );
     }
     if (handle) {
-      await handle.close();
+      await runBoundedCleanup(() => handle.close());
     }
   }
 }
 
 function writeNdjson(obj) {
-  process.stdout.write(`${JSON.stringify(obj)}\n`);
+  if (process.stdout.destroyed || !process.stdout.writable) {
+    return;
+  }
+  try {
+    process.stdout.write(`${JSON.stringify(obj)}\n`);
+  } catch {
+    // Ignore broken stdout pipe when parent process has already cancelled.
+  }
 }
 
-async function readStdinUtf8(maxBytes = 512 * 1024) {
+async function readStdinUtf8(maxBytes = 512 * 1024, { signal = null, timeoutMs = 15000 } = {}) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
-    process.stdin.on('data', (chunk) => {
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      process.stdin.off('data', onData);
+      process.stdin.off('error', onError);
+      process.stdin.off('end', onEnd);
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const fail = (err) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      process.stdin.destroy();
+      reject(err);
+    };
+
+    const onAbort = () => {
+      fail(new ExternalAIError('CANCELLED', 'Request cancelled by user.'));
+    };
+
+    const onData = (chunk) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
       if (total > maxBytes) {
-        reject(new ExternalAIError('INVALID_REQUEST', 'Stdin request exceeded limit.'));
+        fail(new ExternalAIError('INVALID_REQUEST', 'Stdin request exceeded limit.'));
         return;
       }
       chunks.push(buf);
-    });
-    process.stdin.on('error', (err) => {
-      reject(new ExternalAIError('INVALID_REQUEST', sanitizeErrorMessage(err.message)));
-    });
-    process.stdin.on('end', () => {
+    };
+
+    const onError = (err) => {
+      fail(new ExternalAIError('INVALID_REQUEST', sanitizeErrorMessage(err.message)));
+    };
+
+    const onEnd = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
       resolve(Buffer.concat(chunks).toString('utf8'));
-    });
+    };
+
+    const timer = setTimeout(() => {
+      fail(new ExternalAIError('TIMEOUT', 'Timed out reading stdin request.'));
+    }, timeoutMs);
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    process.stdin.on('data', onData);
+    process.stdin.on('error', onError);
+    process.stdin.on('end', onEnd);
   });
 }
 
@@ -527,10 +598,15 @@ async function runCli() {
   const controller = new AbortController();
   process.on('SIGTERM', () => controller.abort());
   process.on('SIGINT', () => controller.abort());
+  process.stdout.on('error', (err) => {
+    if (err?.code === 'EPIPE') {
+      controller.abort();
+    }
+  });
 
   let rawSecret = '';
   try {
-    const raw = await readStdinUtf8();
+    const raw = await readStdinUtf8(512 * 1024, { signal: controller.signal });
     if (!raw.trim()) {
       throw new ExternalAIError('INVALID_REQUEST', 'Empty stdin request.');
     }

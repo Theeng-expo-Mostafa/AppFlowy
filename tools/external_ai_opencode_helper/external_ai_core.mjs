@@ -1,5 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
+import { performance } from 'node:perf_hooks';
+import { StringDecoder } from 'node:string_decoder';
 
 export const OPENCODE_GO_CHAT_URL =
   'https://opencode.ai/inference/go/openai/v1/chat/completions';
@@ -13,6 +15,7 @@ export const PROVIDERS = Object.freeze({
 });
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
+const DEFAULT_MAX_STREAM_MS = 5 * 60 * 1000; // 5 min total stream cap
 
 export class ExternalAIError extends Error {
   constructor(code, safeMessage, statusCode = null) {
@@ -417,11 +420,29 @@ export function requestNoRedirects({
       );
     });
 
-    if (body !== null) {
-      req.write(body);
+    try {
+      if (body !== null) {
+        req.write(body);
+      }
+      req.end();
+    } catch (err) {
+      req.destroy();
+      finishError(
+        new ExternalAIError(
+          'NETWORK_ERROR',
+          sanitizeErrorMessage(`Network error: ${err?.message ?? String(err)}`, secretToRedact),
+        ),
+      );
     }
-    req.end();
   });
+}
+
+function remainingBudgetMs(startedAtMs, totalTimeoutMs) {
+  const remaining = Math.ceil(totalTimeoutMs - (performance.now() - startedAtMs));
+  if (remaining <= 0) {
+    throw new ExternalAIError('TIMEOUT', 'The external AI request timed out.');
+  }
+  return remaining;
 }
 
 function readStreamBounded(stream, { timeoutMs, signal, secretToRedact }) {
@@ -497,15 +518,28 @@ function readStreamBounded(stream, { timeoutMs, signal, secretToRedact }) {
   });
 }
 
-function consumeSseStream(stream, { timeoutMs, signal, secretToRedact, onDelta }) {
+function consumeSseStream(
+  stream,
+  {
+    timeoutMs,
+    maxStreamMs = DEFAULT_MAX_STREAM_MS,
+    signal,
+    secretToRedact,
+    onDelta,
+  },
+) {
   return new Promise((resolve, reject) => {
+    const decoder = new StringDecoder('utf8');
     let buffer = '';
     let content = '';
+    let totalRawBytes = 0;
     let done = false;
     let timer = null;
+    let totalTimer = null;
 
     const cleanup = () => {
       clearTimeout(timer);
+      clearTimeout(totalTimer);
       if (signal) {
         signal.removeEventListener('abort', onAbort);
       }
@@ -549,6 +583,14 @@ function consumeSseStream(stream, { timeoutMs, signal, secretToRedact, onDelta }
       signal.addEventListener('abort', onAbort, { once: true });
     }
     resetTimer();
+    totalTimer = setTimeout(() => {
+      fail(
+        new ExternalAIError(
+          'TIMEOUT',
+          'Streaming response exceeded maximum duration.',
+        ),
+      );
+    }, maxStreamMs);
 
     const processLine = (rawLine) => {
       const line = rawLine.trim();
@@ -561,40 +603,53 @@ function consumeSseStream(stream, { timeoutMs, signal, secretToRedact, onDelta }
         finish();
         return;
       }
+      let parsed;
       try {
-        const parsed = JSON.parse(data);
-        if (parsed?.error) {
-          const safe = extractSafeApiError(data, secretToRedact);
+        parsed = JSON.parse(data);
+      } catch {
+        // Ignore non-JSON SSE keepalive lines.
+        return;
+      }
+      if (parsed?.error) {
+        const safe = extractSafeApiError(data, secretToRedact);
+        fail(
+          new ExternalAIError(
+            'HTTP_ERROR',
+            safe ?? 'Provider returned a streaming error.',
+          ),
+        );
+        return;
+      }
+      const deltaText = parsed?.choices?.[0]?.delta?.content;
+      if (typeof deltaText === 'string' && deltaText.length > 0) {
+        content += deltaText;
+        if (content.length > MAX_RESPONSE_BYTES) {
           fail(
             new ExternalAIError(
-              'HTTP_ERROR',
-              safe ?? 'Provider returned a streaming error.',
+              'INVALID_RESPONSE',
+              'Streaming response exceeded safe size limit.',
             ),
           );
           return;
         }
-        const deltaText = parsed?.choices?.[0]?.delta?.content;
-        if (typeof deltaText === 'string' && deltaText.length > 0) {
-          content += deltaText;
-          if (content.length > MAX_RESPONSE_BYTES) {
-            fail(
-              new ExternalAIError(
-                'INVALID_RESPONSE',
-                'Streaming response exceeded safe size limit.',
-              ),
-            );
-            return;
-          }
-          onDelta?.(deltaText);
-        }
-      } catch {
-        // Ignore non-JSON SSE keepalive lines.
+        onDelta?.(deltaText);
       }
     };
 
     stream.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalRawBytes += buf.length;
+      if (totalRawBytes > MAX_RESPONSE_BYTES) {
+        fail(
+          new ExternalAIError(
+            'INVALID_RESPONSE',
+            'Streaming response exceeded safe size limit.',
+          ),
+        );
+        return;
+      }
       resetTimer();
-      buffer += chunk.toString('utf8');
+      buffer += decoder.write(buf);
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? '';
       for (const line of lines) {
@@ -618,6 +673,7 @@ function consumeSseStream(stream, { timeoutMs, signal, secretToRedact, onDelta }
     });
 
     stream.on('end', () => {
+      buffer += decoder.end();
       if (buffer.trim().length > 0 && !done) {
         processLine(buffer);
       }
@@ -643,6 +699,7 @@ export async function fetchModels({
     allowLoopbackHttpForTest,
   });
 
+  const startedAtMs = performance.now();
   const response = await requestNoRedirects({
     url: modelsUrl,
     method: 'GET',
@@ -656,7 +713,7 @@ export async function fetchModels({
   });
 
   const bodyText = await readStreamBounded(response.stream, {
-    timeoutMs,
+    timeoutMs: remainingBudgetMs(startedAtMs, timeoutMs),
     signal,
     secretToRedact: key,
   });
@@ -720,6 +777,7 @@ export async function sendPrompt({
   stream = true,
   onDelta = null,
   timeoutMs = 30000,
+  maxStreamMs = DEFAULT_MAX_STREAM_MS,
   signal = null,
   allowLoopbackHttpForTest = false,
 }) {
@@ -732,6 +790,7 @@ export async function sendPrompt({
   });
   const payload = buildChatPayload({ model, prompt, stream });
 
+  const startedAtMs = performance.now();
   const response = await requestNoRedirects({
     url: chatCompletionsUrl,
     method: 'POST',
@@ -748,7 +807,7 @@ export async function sendPrompt({
 
   if (response.statusCode < 200 || response.statusCode >= 300) {
     const errBody = await readStreamBounded(response.stream, {
-      timeoutMs,
+      timeoutMs: remainingBudgetMs(startedAtMs, timeoutMs),
       signal,
       secretToRedact: key,
     });
@@ -759,6 +818,7 @@ export async function sendPrompt({
   if (stream && contentType.includes('text/event-stream')) {
     const content = await consumeSseStream(response.stream, {
       timeoutMs,
+      maxStreamMs,
       signal,
       secretToRedact: key,
       onDelta,
@@ -767,7 +827,7 @@ export async function sendPrompt({
   }
 
   const bodyText = await readStreamBounded(response.stream, {
-    timeoutMs,
+    timeoutMs: remainingBudgetMs(startedAtMs, timeoutMs),
     signal,
     secretToRedact: key,
   });

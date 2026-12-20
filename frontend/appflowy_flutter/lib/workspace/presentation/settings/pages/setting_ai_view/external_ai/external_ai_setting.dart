@@ -22,8 +22,8 @@ class ExternalAISetting extends StatefulWidget {
 }
 
 class _ExternalAISettingState extends State<ExternalAISetting> {
-  late final ExternalAIController _controller;
-  late final bool _ownsController;
+  late ExternalAIController _controller;
+  late bool _ownsController;
   late final ExpandableController _expandableController;
   final TextEditingController _customUrlController = TextEditingController();
   final TextEditingController _apiKeyController = TextEditingController();
@@ -41,18 +41,38 @@ class _ExternalAISettingState extends State<ExternalAISetting> {
       initialExpanded: _controller.isOptedIn,
     );
     _lastCredentialEpoch = _controller.credentialResetEpoch;
+    _syncControllersFromState();
     _controller.addListener(_onControllerChanged);
   }
 
-  void _onControllerChanged() {
+  @override
+  void didUpdateWidget(covariant ExternalAISetting oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.controller != oldWidget.controller) {
+      _controller.removeListener(_onControllerChanged);
+      if (_ownsController) {
+        _controller.dispose();
+      }
+      _ownsController = widget.controller == null;
+      _controller = widget.controller ?? ExternalAIController();
+      _lastCredentialEpoch = _controller.credentialResetEpoch;
+      _apiKeyController.clear();
+      _syncControllersFromState();
+      _controller.addListener(_onControllerChanged);
+    }
+  }
+
+  void _syncControllersFromState() {
     if (_expandableController.value != _controller.isOptedIn) {
       _expandableController.value = _controller.isOptedIn;
     }
-    if (_lastCredentialEpoch != _controller.credentialResetEpoch) {
-      _lastCredentialEpoch = _controller.credentialResetEpoch;
-      if (_apiKeyController.text.isNotEmpty) {
-        _apiKeyController.clear();
-      }
+    if (_customUrlController.text != _controller.customBaseUrl) {
+      _customUrlController.value = TextEditingValue(
+        text: _controller.customBaseUrl,
+        selection: TextSelection.collapsed(
+          offset: _controller.customBaseUrl.length,
+        ),
+      );
     }
     if (_modelController.text != _controller.selectedModel) {
       _modelController.value = TextEditingValue(
@@ -62,6 +82,16 @@ class _ExternalAISettingState extends State<ExternalAISetting> {
         ),
       );
     }
+  }
+
+  void _onControllerChanged() {
+    if (_lastCredentialEpoch != _controller.credentialResetEpoch) {
+      _lastCredentialEpoch = _controller.credentialResetEpoch;
+      if (_apiKeyController.text.isNotEmpty) {
+        _apiKeyController.clear();
+      }
+    }
+    _syncControllersFromState();
   }
 
   @override
@@ -189,11 +219,7 @@ class _ExternalAIPanelBody extends StatelessWidget {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final availableModels = controller.availableModels;
-    final selectedInDropdown = availableModels.any(
-      (model) => model.id == controller.selectedModel,
-    )
-        ? controller.selectedModel
-        : null;
+    final selectedInDropdown = controller.selectedModelInDropdown;
 
     return Container(
       key: const Key('external_ai_panel_body'),
@@ -207,9 +233,9 @@ class _ExternalAIPanelBody extends StatelessWidget {
         children: [
           _buildProviderSection(context),
           const VSpace(10),
-          if (controller.provider == ExternalAIProviderType.openCodeGo)
+          if (controller.showOpenCodeGoEndpointInfo)
             _buildReadOnlyEndpointSummary(context)
-          else if (controller.provider.requiresCustomBaseUrl)
+          else if (controller.showCustomEndpointField)
             _buildCustomEndpointField(context)
           else
             _buildOpenCodeSdkNotice(context),
@@ -302,12 +328,12 @@ class _ExternalAIPanelBody extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'Chat: ${ExternalAIEndpoints.openCodeGoChatCompletionsUri}',
+              controller.openCodeGoChatEndpointText,
               style: textStyle,
             ),
             const VSpace(2),
             Text(
-              'Models: ${ExternalAIEndpoints.openCodeGoModelsUri}',
+              controller.openCodeGoModelsEndpointText,
               style: textStyle,
             ),
           ],
@@ -371,15 +397,11 @@ class _ExternalAIPanelBody extends StatelessWidget {
   }
 
   Widget _buildBearerKeySection(BuildContext context) {
-    final keyLabel = controller.provider.requiresBearerKey
-        ? 'Session Bearer Key (Masked, In-Memory Only)'
-        : 'Go Session Key for Agent Requests (Masked, In-Memory Only)';
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         FlowyText.medium(
-          keyLabel,
+          controller.bearerKeyLabel,
           fontSize: 12,
           figmaLineHeight: 16,
         ),
@@ -521,11 +543,7 @@ class _ExternalAIPanelBody extends StatelessWidget {
         OutlinedButton(
           key: const Key('external_ai_test_connection_button'),
           onPressed: controller.isBusy ? null : controller.testConnection,
-          child: Text(
-            controller.provider == ExternalAIProviderType.openCodeAgentSdk
-                ? 'Test Local SDK Session'
-                : 'Test Connection',
-          ),
+          child: Text(controller.primaryTestActionLabel),
         ),
         Semantics(
           toggled: controller.streamEnabled,

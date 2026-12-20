@@ -1,5 +1,3 @@
-import 'dart:async';
-
 enum ExternalAIProviderType {
   openCodeGo,
   customOpenAICompatible,
@@ -131,7 +129,9 @@ class ExternalAIEndpoints {
     }
 
     final scheme = uri.scheme.toLowerCase();
-    final isLoopback = uri.host == '127.0.0.1' || uri.host == 'localhost';
+    final isLoopback = uri.host == '127.0.0.1' ||
+        uri.host == 'localhost' ||
+        uri.host == '::1';
     final isAllowedScheme = scheme == 'https' ||
         allowLoopbackHttpForTest && scheme == 'http' && isLoopback;
     if (!isAllowedScheme) {
@@ -169,13 +169,9 @@ class ExternalAIEndpoints {
 
     final chatUri = uri.replace(
       path: '$apiBasePath/chat/completions',
-      query: null,
-      fragment: null,
     );
     final modelsUri = uri.replace(
       path: '$apiBasePath/models',
-      query: null,
-      fragment: null,
     );
 
     return ExternalAIEndpoints(
@@ -244,6 +240,10 @@ class ExternalAICancellationToken {
     _listeners.add(listener);
   }
 
+  void removeListener(void Function() listener) {
+    _listeners.remove(listener);
+  }
+
   void cancel() {
     if (_isCancelled) {
       return;
@@ -284,7 +284,7 @@ String sanitizeExternalAIError(
     'Bearer [REDACTED]',
   );
   text = text.replaceAll(
-    RegExp(r'authorization\s*[:=]\s*[^\s,;]+', caseSensitive: false),
+    RegExp(r'(authorization|x-api-key)\s*[:=]\s*[^\s,;]+', caseSensitive: false),
     'authorization: [REDACTED]',
   );
   text = text.replaceAll(
@@ -292,14 +292,20 @@ String sanitizeExternalAIError(
     '[REDACTED]',
   );
   text = text.replaceAll(
-    RegExp(r'\bsk-[A-Za-z0-9_\-]{8,}\b'),
+    RegExp(r'\b(sk|oc|pk)-[A-Za-z0-9_\-]{8,}\b', caseSensitive: false),
     '[REDACTED]',
   );
   text = text.replaceAll(RegExp(r'[\r\n\t]+'), ' ').trim();
   if (text.isEmpty) {
     return 'Request failed with an unexpected error.';
   }
+  if (maxLength <= 0) {
+    return '';
+  }
   if (text.length > maxLength) {
+    if (maxLength <= 3) {
+      return text.substring(0, maxLength);
+    }
     return '${text.substring(0, maxLength - 3)}...';
   }
   return text;

@@ -35,7 +35,7 @@ class ExternalAIController extends ChangeNotifier {
   ExternalAIActivity _activity = ExternalAIActivity.idle;
   String? _statusMessage;
   String? _errorMessage;
-  String _responseText = '';
+  final StringBuffer _responseBuffer = StringBuffer();
   ExternalAICancellationToken? _activeCancellationToken;
   bool _disposed = false;
 
@@ -52,10 +52,30 @@ class ExternalAIController extends ChangeNotifier {
   bool get isBusy => _activity != ExternalAIActivity.idle;
   String? get statusMessage => _statusMessage;
   String? get errorMessage => _errorMessage;
-  String get responseText => _responseText;
+  String get responseText => _responseBuffer.toString();
+
+  // Presenter-style display helpers so the View remains a Humble Object.
+  bool get showOpenCodeGoEndpointInfo =>
+      _provider == ExternalAIProviderType.openCodeGo;
+  bool get showCustomEndpointField => _provider.requiresCustomBaseUrl;
+  String get openCodeGoChatEndpointText =>
+      'Chat: ${ExternalAIEndpoints.openCodeGoChatCompletionsUri}';
+  String get openCodeGoModelsEndpointText =>
+      'Models: ${ExternalAIEndpoints.openCodeGoModelsUri}';
+  String get bearerKeyLabel => _provider.requiresBearerKey
+      ? 'Session Bearer Key (Masked, In-Memory Only)'
+      : 'Go Session Key for Agent Requests (Masked, In-Memory Only)';
+  String get primaryTestActionLabel =>
+      _provider == ExternalAIProviderType.openCodeAgentSdk
+          ? 'Test Local SDK Session'
+          : 'Test Connection';
+  String? get selectedModelInDropdown =>
+      _availableModels.any((model) => model.id == _selectedModel)
+          ? _selectedModel
+          : null;
 
   void setOptIn(bool enabled) {
-    if (_isOptedIn == enabled) {
+    if (_disposed || _isOptedIn == enabled) {
       return;
     }
     _isOptedIn = enabled;
@@ -73,13 +93,14 @@ class ExternalAIController extends ChangeNotifier {
   }
 
   void setProvider(ExternalAIProviderType nextProvider) {
-    if (_provider == nextProvider) {
+    if (_disposed || _provider == nextProvider) {
       return;
     }
     cancelActiveRequest();
     final hadKey = hasApiKey;
     _provider = nextProvider;
     _clearSessionApiKey();
+    _selectedModel = '';
     _availableModels = const [];
     _errorMessage = null;
     _statusMessage = hadKey
@@ -89,13 +110,14 @@ class ExternalAIController extends ChangeNotifier {
   }
 
   void setCustomBaseUrl(String nextBaseUrl) {
-    if (_customBaseUrl == nextBaseUrl) {
+    if (_disposed || _customBaseUrl == nextBaseUrl) {
       return;
     }
     cancelActiveRequest();
     final hadKey = hasApiKey;
     _customBaseUrl = nextBaseUrl;
     _clearSessionApiKey();
+    _selectedModel = '';
     _availableModels = const [];
     _errorMessage = null;
     if (hadKey) {
@@ -106,7 +128,7 @@ class ExternalAIController extends ChangeNotifier {
   }
 
   void setApiKey(String value) {
-    if (_apiKey == value) {
+    if (_disposed || _apiKey == value) {
       return;
     }
     _apiKey = value;
@@ -115,9 +137,10 @@ class ExternalAIController extends ChangeNotifier {
   }
 
   void clearApiKey() {
-    if (!hasApiKey && _apiKey.isEmpty) {
+    if (_disposed || (!hasApiKey && _apiKey.isEmpty)) {
       return;
     }
+    cancelActiveRequest();
     _clearSessionApiKey();
     _statusMessage = 'Session bearer key cleared.';
     _errorMessage = null;
@@ -125,7 +148,7 @@ class ExternalAIController extends ChangeNotifier {
   }
 
   void setSelectedModel(String modelId) {
-    if (_selectedModel == modelId) {
+    if (_disposed || _selectedModel == modelId) {
       return;
     }
     _selectedModel = modelId;
@@ -134,7 +157,7 @@ class ExternalAIController extends ChangeNotifier {
   }
 
   void setStreamEnabled(bool enabled) {
-    if (_streamEnabled == enabled) {
+    if (_disposed || _streamEnabled == enabled) {
       return;
     }
     _streamEnabled = enabled;
@@ -142,7 +165,10 @@ class ExternalAIController extends ChangeNotifier {
   }
 
   void clearResponse() {
-    _responseText = '';
+    if (_disposed) {
+      return;
+    }
+    _responseBuffer.clear();
     _errorMessage = null;
     _safeNotify();
   }
@@ -164,6 +190,7 @@ class ExternalAIController extends ChangeNotifier {
     if (!_ensureCanStart(ExternalAIActivity.testingConnection)) {
       return;
     }
+    final requestKey = _apiKey;
     final token = _startActivity(
       ExternalAIActivity.testingConnection,
       status: 'Testing connection...',
@@ -176,19 +203,19 @@ class ExternalAIController extends ChangeNotifier {
           await _httpClient.testConnection(
             isOptedIn: _isOptedIn,
             provider: _provider,
-            apiKey: _apiKey,
+            apiKey: requestKey,
             customBaseUrl: _customBaseUrl,
             cancellationToken: token,
           ),
         ExternalAIProviderType.openCodeAgentSdk =>
           await _sdkBridge.testConnection(
             isOptedIn: _isOptedIn,
-            apiKey: _apiKey,
+            apiKey: requestKey,
             cancellationToken: token,
           ),
       };
 
-      if (token.isCancelled || _disposed) {
+      if (!_isCurrentActive(token)) {
         return;
       }
       if (result.models.isNotEmpty) {
@@ -197,9 +224,9 @@ class ExternalAIController extends ChangeNotifier {
       _statusMessage = result.message;
       _errorMessage = null;
     } on ExternalAIException catch (e) {
-      _handleException(e, token);
+      _handleException(e, token, requestKey: requestKey);
     } catch (e) {
-      _handleUnexpectedError(e, token);
+      _handleUnexpectedError(e, token, requestKey: requestKey);
     } finally {
       _finishActivity(token);
     }
@@ -209,6 +236,7 @@ class ExternalAIController extends ChangeNotifier {
     if (!_ensureCanStart(ExternalAIActivity.refreshingModels)) {
       return;
     }
+    final requestKey = _apiKey;
     final token = _startActivity(
       ExternalAIActivity.refreshingModels,
       status: 'Refreshing models...',
@@ -221,18 +249,18 @@ class ExternalAIController extends ChangeNotifier {
           await _httpClient.fetchModels(
             isOptedIn: _isOptedIn,
             provider: _provider,
-            apiKey: _apiKey,
+            apiKey: requestKey,
             customBaseUrl: _customBaseUrl,
             cancellationToken: token,
           ),
         ExternalAIProviderType.openCodeAgentSdk => await _sdkBridge.fetchModels(
             isOptedIn: _isOptedIn,
-            apiKey: _apiKey,
+            apiKey: requestKey,
             cancellationToken: token,
           ),
       };
 
-      if (token.isCancelled || _disposed) {
+      if (!_isCurrentActive(token)) {
         return;
       }
       _availableModels = models;
@@ -241,9 +269,9 @@ class ExternalAIController extends ChangeNotifier {
           : 'Loaded ${models.length} models. Select a model manually.';
       _errorMessage = null;
     } on ExternalAIException catch (e) {
-      _handleException(e, token);
+      _handleException(e, token, requestKey: requestKey);
     } catch (e) {
-      _handleUnexpectedError(e, token);
+      _handleUnexpectedError(e, token, requestKey: requestKey);
     } finally {
       _finishActivity(token);
     }
@@ -253,12 +281,21 @@ class ExternalAIController extends ChangeNotifier {
     if (!_ensureCanStart(ExternalAIActivity.sendingPrompt)) {
       return;
     }
+    final requestKey = _apiKey;
     final token = _startActivity(
       ExternalAIActivity.sendingPrompt,
       status: _streamEnabled ? 'Streaming response...' : 'Waiting for response...',
     );
-    _responseText = '';
+    _responseBuffer.clear();
     _safeNotify();
+
+    void handleDelta(String delta) {
+      if (!_isCurrentActive(token)) {
+        return;
+      }
+      _responseBuffer.write(delta);
+      _safeNotify();
+    }
 
     try {
       final result = switch (_provider) {
@@ -267,57 +304,54 @@ class ExternalAIController extends ChangeNotifier {
           await _httpClient.sendPrompt(
             isOptedIn: _isOptedIn,
             provider: _provider,
-            apiKey: _apiKey,
+            apiKey: requestKey,
             model: _selectedModel,
             prompt: prompt,
             customBaseUrl: _customBaseUrl,
             stream: _streamEnabled,
             cancellationToken: token,
-            onDelta: (delta) {
-              if (token.isCancelled || _disposed) {
-                return;
-              }
-              _responseText += delta;
-              _safeNotify();
-            },
+            onDelta: handleDelta,
           ),
         ExternalAIProviderType.openCodeAgentSdk => await _sdkBridge.sendPrompt(
             isOptedIn: _isOptedIn,
             model: _selectedModel,
             prompt: prompt,
-            apiKey: _apiKey,
+            apiKey: requestKey,
             stream: _streamEnabled,
             cancellationToken: token,
-            onDelta: (delta) {
-              if (token.isCancelled || _disposed) {
-                return;
-              }
-              _responseText += delta;
-              _safeNotify();
-            },
+            onDelta: handleDelta,
           ),
       };
 
-      if (token.isCancelled || _disposed) {
+      if (!_isCurrentActive(token)) {
         return;
       }
-      if (_responseText.isEmpty && result.content.isNotEmpty) {
-        _responseText = result.content;
+      if (_responseBuffer.isEmpty && result.content.isNotEmpty) {
+        _responseBuffer.write(result.content);
       }
       _statusMessage = result.streamed
           ? 'Completed (streamed) with ${result.model}.'
           : 'Completed with ${result.model}.';
       _errorMessage = null;
     } on ExternalAIException catch (e) {
-      _handleException(e, token);
+      _handleException(e, token, requestKey: requestKey);
     } catch (e) {
-      _handleUnexpectedError(e, token);
+      _handleUnexpectedError(e, token, requestKey: requestKey);
     } finally {
       _finishActivity(token);
     }
   }
 
+  bool _isCurrentActive(ExternalAICancellationToken token) {
+    return !_disposed &&
+        !token.isCancelled &&
+        identical(_activeCancellationToken, token);
+  }
+
   bool _ensureCanStart(ExternalAIActivity nextActivity) {
+    if (_disposed) {
+      return false;
+    }
     if (!_isOptedIn) {
       _errorMessage = 'Enable External AI opt-in first. No automatic requests are sent.';
       _safeNotify();
@@ -346,9 +380,10 @@ class ExternalAIController extends ChangeNotifier {
 
   void _handleException(
     ExternalAIException exception,
-    ExternalAICancellationToken token,
-  ) {
-    if (_disposed) {
+    ExternalAICancellationToken token, {
+    required String requestKey,
+  }) {
+    if (_disposed || !identical(_activeCancellationToken, token)) {
       return;
     }
     if (exception.code == ExternalAIErrorCode.cancelled || token.isCancelled) {
@@ -358,21 +393,24 @@ class ExternalAIController extends ChangeNotifier {
     }
     _errorMessage = sanitizeExternalAIError(
       exception.safeMessage,
-      secretToRedact: _apiKey,
+      secretToRedact: requestKey,
     );
     _statusMessage = null;
   }
 
   void _handleUnexpectedError(
     Object error,
-    ExternalAICancellationToken token,
-  ) {
-    if (_disposed || token.isCancelled) {
+    ExternalAICancellationToken token, {
+    required String requestKey,
+  }) {
+    if (_disposed ||
+        token.isCancelled ||
+        !identical(_activeCancellationToken, token)) {
       return;
     }
     _errorMessage = sanitizeExternalAIError(
       error.toString(),
-      secretToRedact: _apiKey,
+      secretToRedact: requestKey,
     );
     _statusMessage = null;
   }
@@ -402,6 +440,7 @@ class ExternalAIController extends ChangeNotifier {
     _activeCancellationToken?.cancel();
     _activeCancellationToken = null;
     _apiKey = '';
+    _responseBuffer.clear();
     super.dispose();
   }
 

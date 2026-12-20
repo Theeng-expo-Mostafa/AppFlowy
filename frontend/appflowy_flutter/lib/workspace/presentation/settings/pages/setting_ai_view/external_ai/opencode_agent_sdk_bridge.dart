@@ -57,12 +57,17 @@ class DartIoExternalAIProcessRunner implements ExternalAIProcessRunner {
       includeParentEnvironment: false,
     );
 
-    process.stdin.writeln(request.stdinPayload);
-    await process.stdin.flush();
-    await process.stdin.close();
+    // Drain stderr immediately so the child process never blocks on stderr buffers.
+    unawaited(process.stderr.drain<void>().catchError((_) {}));
 
-    // Drain stderr silently so the child process never blocks on stderr buffers.
-    unawaited(process.stderr.drain<void>());
+    try {
+      process.stdin.writeln(request.stdinPayload);
+      await process.stdin.flush().timeout(request.timeout);
+      await process.stdin.close().timeout(request.timeout);
+    } catch (_) {
+      process.kill(ProcessSignal.sigkill);
+      rethrow;
+    }
 
     final stdoutLines = process.stdout
         .transform(const Utf8Decoder(allowMalformed: true))
@@ -71,7 +76,22 @@ class DartIoExternalAIProcessRunner implements ExternalAIProcessRunner {
     return ExternalAIHelperProcessHandle(
       stdoutLines: stdoutLines,
       exitCode: process.exitCode,
-      kill: () => process.kill(ProcessSignal.sigkill),
+      kill: () {
+        if (Platform.isWindows) {
+          process.kill(ProcessSignal.sigkill);
+          return;
+        }
+        process.kill();
+        unawaited(
+          process.exitCode.timeout(
+            const Duration(milliseconds: 500),
+            onTimeout: () {
+              process.kill(ProcessSignal.sigkill);
+              return -1;
+            },
+          ),
+        );
+      },
     );
   }
 }
@@ -296,12 +316,20 @@ class OpenCodeAgentSdkBridge {
       );
     }
 
-    if (secretToRedact.trim().isEmpty) {
+    final trimmedSecret = secretToRedact.trim();
+    if (trimmedSecret.isEmpty) {
       throw const ExternalAIException(
         ExternalAIErrorCode.missingApiKey,
         'Enter a Go session key.',
       );
     }
+    if (trimmedSecret.contains('\r') || trimmedSecret.contains('\n')) {
+      throw const ExternalAIException(
+        ExternalAIErrorCode.missingApiKey,
+        'Session key contains invalid control characters.',
+      );
+    }
+
     final isolatedDir = await Directory.systemTemp.createTemp(
       'appflowy_opencode_isolated_',
     );
@@ -309,8 +337,20 @@ class OpenCodeAgentSdkBridge {
     ExternalAIHelperProcessHandle? handle;
     StreamSubscription<String>? stdoutSub;
     Timer? timer;
+    void Function()? cancelListener;
+    var exitedCleanly = false;
+    var killed = false;
+
+    void killOnce() {
+      if (!killed && !exitedCleanly) {
+        killed = true;
+        handle?.kill();
+      }
+    }
 
     try {
+      cancellationToken?.throwIfCancelled();
+
       handle = await _processRunner.start(
         ExternalAIHelperProcessRequest(
           executable: _nodeExecutable,
@@ -318,8 +358,16 @@ class OpenCodeAgentSdkBridge {
           workingDirectory: isolatedDir.path,
           environment: {
             ...buildMinimalIsolatedEnvironment(),
-            for (final key in ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA',
-              'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME'])
+            for (final key in [
+              'HOME',
+              'USERPROFILE',
+              'APPDATA',
+              'LOCALAPPDATA',
+              'XDG_CONFIG_HOME',
+              'XDG_DATA_HOME',
+              'XDG_CACHE_HOME',
+              'XDG_STATE_HOME',
+            ])
               key: isolatedDir.path,
             'OPENCODE_DISABLE_PROJECT_CONFIG': '1',
             'OPENCODE_DISABLE_DEFAULT_PLUGINS': '1',
@@ -329,11 +377,15 @@ class OpenCodeAgentSdkBridge {
         ),
       );
 
+      cancellationToken?.throwIfCancelled();
+
       final completer = Completer<Map<String, dynamic>>();
+      var totalStdoutChars = 0;
+      const maxStdoutChars = 2 * 1024 * 1024;
 
       void fail(ExternalAIException exception) {
         timer?.cancel();
-        handle?.kill();
+        killOnce();
         if (!completer.isCompleted) {
           completer.completeError(exception);
         }
@@ -349,17 +401,18 @@ class OpenCodeAgentSdkBridge {
         );
       });
 
-      cancellationToken?.addListener(() {
-        fail(
-          const ExternalAIException(
-            ExternalAIErrorCode.cancelled,
-            'Request cancelled by user.',
-          ),
-        );
-      });
-
       stdoutSub = handle.stdoutLines.listen(
         (line) {
+          totalStdoutChars += line.length;
+          if (totalStdoutChars > maxStdoutChars) {
+            fail(
+              const ExternalAIException(
+                ExternalAIErrorCode.invalidResponse,
+                'Isolated OpenCode helper output exceeded safe size limit.',
+              ),
+            );
+            return;
+          }
           final trimmed = line.trim();
           if (trimmed.isEmpty) {
             return;
@@ -389,7 +442,7 @@ class OpenCodeAgentSdkBridge {
                   _mapHelperErrorCode(rawCode),
                   sanitizeExternalAIError(
                     rawMessage,
-                    secretToRedact: secretToRedact,
+                    secretToRedact: trimmedSecret,
                   ),
                 ),
               );
@@ -404,7 +457,7 @@ class OpenCodeAgentSdkBridge {
               ExternalAIErrorCode.helperUnavailable,
               sanitizeExternalAIError(
                 error.toString(),
-                secretToRedact: secretToRedact,
+                secretToRedact: trimmedSecret,
               ),
             ),
           );
@@ -423,16 +476,25 @@ class OpenCodeAgentSdkBridge {
         cancelOnError: true,
       );
 
+      cancelListener = () {
+        fail(
+          const ExternalAIException(
+            ExternalAIErrorCode.cancelled,
+            'Request cancelled by user.',
+          ),
+        );
+      };
+      cancellationToken?.addListener(cancelListener);
+
       final result = await completer.future;
-      unawaited(
-        handle.exitCode.timeout(
-          const Duration(seconds: 2),
-          onTimeout: () {
-            handle?.kill();
-            return -1;
-          },
-        ),
-      );
+
+      // Allow the helper to finish clean session.delete() / server.close() before exit.
+      try {
+        await handle.exitCode.timeout(const Duration(seconds: 2));
+        exitedCleanly = true;
+      } on TimeoutException {
+        killOnce();
+      }
       return result;
     } on ProcessException {
       throw const ExternalAIException(
@@ -446,13 +508,23 @@ class OpenCodeAgentSdkBridge {
         ExternalAIErrorCode.helperUnavailable,
         sanitizeExternalAIError(
           e.toString(),
-          secretToRedact: secretToRedact,
+          secretToRedact: trimmedSecret,
         ),
       );
     } finally {
       timer?.cancel();
+      if (cancelListener != null) {
+        cancellationToken?.removeListener(cancelListener);
+      }
       unawaited(stdoutSub?.cancel());
-      handle?.kill();
+      if (!exitedCleanly && handle != null) {
+        killOnce();
+        try {
+          await handle.exitCode.timeout(const Duration(milliseconds: 500));
+        } catch (_) {
+          // Best-effort wait so Windows releases handles before temp dir deletion.
+        }
+      }
       try {
         if (isolatedDir.existsSync()) {
           await isolatedDir.delete(recursive: true);

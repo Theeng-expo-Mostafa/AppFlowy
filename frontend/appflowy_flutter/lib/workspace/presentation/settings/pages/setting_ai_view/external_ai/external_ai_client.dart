@@ -51,19 +51,38 @@ class DartIoExternalAIHttpTransport implements ExternalAIHttpTransport {
   }) async {
     cancellationToken?.throwIfCancelled();
 
+    final stopwatch = Stopwatch()..start();
+    Duration remainingTimeout() {
+      final remaining = request.timeout - stopwatch.elapsed;
+      if (remaining <= Duration.zero) {
+        throw const ExternalAIException(
+          ExternalAIErrorCode.timeout,
+          'The external AI request timed out.',
+        );
+      }
+      return remaining;
+    }
+
     final client = HttpClient()
       ..connectionTimeout = request.timeout
       ..idleTimeout = request.timeout
       ..autoUncompress = true;
 
-    cancellationToken?.addListener(() {
+    void onCancel() {
       client.close(force: true);
-    });
+    }
+
+    cancellationToken?.addListener(onCancel);
+
+    void closeAndDetach() {
+      cancellationToken?.removeListener(onCancel);
+      client.close(force: true);
+    }
 
     try {
       final ioRequest = await client
           .openUrl(request.method, request.uri)
-          .timeout(request.timeout);
+          .timeout(remainingTimeout());
 
       // Explicitly block all HTTP redirects to prevent leaking Authorization headers.
       ioRequest.followRedirects = false;
@@ -79,7 +98,10 @@ class DartIoExternalAIHttpTransport implements ExternalAIHttpTransport {
         ioRequest.add(bytes);
       }
 
-      final ioResponse = await ioRequest.close().timeout(request.timeout);
+      final ioResponse =
+          await ioRequest.close().timeout(remainingTimeout());
+      cancellationToken?.throwIfCancelled();
+
       final normalizedHeaders = <String, String>{};
       ioResponse.headers.forEach((name, values) {
         if (values.isNotEmpty) {
@@ -91,16 +113,16 @@ class DartIoExternalAIHttpTransport implements ExternalAIHttpTransport {
         statusCode: ioResponse.statusCode,
         headers: normalizedHeaders,
         bodyStream: ioResponse,
-        close: () => client.close(force: true),
+        close: closeAndDetach,
       );
     } on TimeoutException {
-      client.close(force: true);
+      closeAndDetach();
       throw const ExternalAIException(
         ExternalAIErrorCode.timeout,
         'The external AI request timed out.',
       );
     } on SocketException catch (e) {
-      client.close(force: true);
+      closeAndDetach();
       if (cancellationToken?.isCancelled == true) {
         throw const ExternalAIException(
           ExternalAIErrorCode.cancelled,
@@ -112,7 +134,7 @@ class DartIoExternalAIHttpTransport implements ExternalAIHttpTransport {
         sanitizeExternalAIError('Network error: ${e.message}'),
       );
     } on HttpException catch (e) {
-      client.close(force: true);
+      closeAndDetach();
       if (cancellationToken?.isCancelled == true) {
         throw const ExternalAIException(
           ExternalAIErrorCode.cancelled,
@@ -124,10 +146,10 @@ class DartIoExternalAIHttpTransport implements ExternalAIHttpTransport {
         sanitizeExternalAIError('HTTP transport error: ${e.message}'),
       );
     } on ExternalAIException {
-      client.close(force: true);
+      closeAndDetach();
       rethrow;
     } catch (e) {
-      client.close(force: true);
+      closeAndDetach();
       if (cancellationToken?.isCancelled == true) {
         throw const ExternalAIException(
           ExternalAIErrorCode.cancelled,
@@ -147,15 +169,50 @@ class ExternalAIHttpClient {
     ExternalAIHttpTransport? transport,
     this.requestTimeout = const Duration(seconds: 30),
     this.streamIdleTimeout = const Duration(seconds: 45),
+    this.maxStreamDuration = const Duration(minutes: 5),
     this.allowLoopbackHttpForTest = false,
   }) : _transport = transport ?? const DartIoExternalAIHttpTransport();
 
   final ExternalAIHttpTransport _transport;
   final Duration requestTimeout;
   final Duration streamIdleTimeout;
+  final Duration maxStreamDuration;
   final bool allowLoopbackHttpForTest;
 
   static const int _maxResponseBytes = 2 * 1024 * 1024; // 2 MiB safety cap
+
+  Duration _remainingBudget(Stopwatch stopwatch) {
+    final remaining = requestTimeout - stopwatch.elapsed;
+    if (remaining <= Duration.zero) {
+      throw const ExternalAIException(
+        ExternalAIErrorCode.timeout,
+        'The external AI request timed out.',
+      );
+    }
+    return remaining;
+  }
+
+  Future<ExternalAIHttpResponse> _sendRedacted(
+    ExternalAIHttpRequest request, {
+    required String secretToRedact,
+    ExternalAICancellationToken? cancellationToken,
+  }) async {
+    try {
+      return await _transport.send(
+        request,
+        cancellationToken: cancellationToken,
+      );
+    } on ExternalAIException catch (e) {
+      throw ExternalAIException(
+        e.code,
+        sanitizeExternalAIError(
+          e.safeMessage,
+          secretToRedact: secretToRedact,
+        ),
+        statusCode: e.statusCode,
+      );
+    }
+  }
 
   Map<String, dynamic> buildChatRequestPayload({
     required String model,
@@ -205,13 +262,15 @@ class ExternalAIHttpClient {
       allowLoopbackHttpForTest: allowLoopbackHttpForTest,
     );
 
-    final response = await _transport.send(
+    final stopwatch = Stopwatch()..start();
+    final response = await _sendRedacted(
       ExternalAIHttpRequest(
         method: 'GET',
         uri: endpoints.modelsUri,
         headers: _buildHeaders(sanitizedKey, acceptSse: false),
         timeout: requestTimeout,
       ),
+      secretToRedact: sanitizedKey,
       cancellationToken: cancellationToken,
     );
 
@@ -219,7 +278,8 @@ class ExternalAIHttpClient {
       _checkRedirect(response);
       final bodyText = await _readBodyBounded(
         response.bodyStream,
-        timeout: requestTimeout,
+        timeout: _remainingBudget(stopwatch),
+        secretToRedact: sanitizedKey,
         cancellationToken: cancellationToken,
       );
       _checkHttpStatus(
@@ -282,7 +342,8 @@ class ExternalAIHttpClient {
       stream: stream,
     );
 
-    final response = await _transport.send(
+    final stopwatch = Stopwatch()..start();
+    final response = await _sendRedacted(
       ExternalAIHttpRequest(
         method: 'POST',
         uri: endpoints.chatCompletionsUri,
@@ -290,6 +351,7 @@ class ExternalAIHttpClient {
         body: jsonEncode(payload),
         timeout: requestTimeout,
       ),
+      secretToRedact: sanitizedKey,
       cancellationToken: cancellationToken,
     );
 
@@ -299,7 +361,8 @@ class ExternalAIHttpClient {
       if (response.statusCode < 200 || response.statusCode >= 300) {
         final errorBody = await _readBodyBounded(
           response.bodyStream,
-          timeout: requestTimeout,
+          timeout: _remainingBudget(stopwatch),
+          secretToRedact: sanitizedKey,
           cancellationToken: cancellationToken,
         );
         _checkHttpStatus(
@@ -326,7 +389,8 @@ class ExternalAIHttpClient {
 
       final bodyText = await _readBodyBounded(
         response.bodyStream,
-        timeout: requestTimeout,
+        timeout: _remainingBudget(stopwatch),
+        secretToRedact: sanitizedKey,
         cancellationToken: cancellationToken,
       );
       final decoded = _decodeJson(bodyText, secretToRedact: sanitizedKey);
@@ -591,8 +655,17 @@ class ExternalAIHttpClient {
   Future<String> _readBodyBounded(
     Stream<List<int>> stream, {
     required Duration timeout,
+    required String secretToRedact,
     ExternalAICancellationToken? cancellationToken,
   }) async {
+    cancellationToken?.throwIfCancelled();
+    if (timeout <= Duration.zero) {
+      throw const ExternalAIException(
+        ExternalAIErrorCode.timeout,
+        'Timed out reading external AI response.',
+      );
+    }
+
     final completer = Completer<String>();
     final bytes = <int>[];
     StreamSubscription<List<int>>? subscription;
@@ -606,20 +679,20 @@ class ExternalAIHttpClient {
       unawaited(subscription?.cancel());
     }
 
+    void onCancel() {
+      finishError(
+        const ExternalAIException(
+          ExternalAIErrorCode.cancelled,
+          'Request cancelled by user.',
+        ),
+      );
+    }
+
     timer = Timer(timeout, () {
       finishError(
         const ExternalAIException(
           ExternalAIErrorCode.timeout,
           'Timed out reading external AI response.',
-        ),
-      );
-    });
-
-    cancellationToken?.addListener(() {
-      finishError(
-        const ExternalAIException(
-          ExternalAIErrorCode.cancelled,
-          'Request cancelled by user.',
         ),
       );
     });
@@ -650,7 +723,10 @@ class ExternalAIHttpClient {
         finishError(
           ExternalAIException(
             ExternalAIErrorCode.networkError,
-            sanitizeExternalAIError(error.toString()),
+            sanitizeExternalAIError(
+              error.toString(),
+              secretToRedact: secretToRedact,
+            ),
           ),
         );
       },
@@ -663,7 +739,15 @@ class ExternalAIHttpClient {
       cancelOnError: true,
     );
 
-    return completer.future;
+    cancellationToken?.addListener(onCancel);
+
+    try {
+      return await completer.future;
+    } finally {
+      timer.cancel();
+      cancellationToken?.removeListener(onCancel);
+      unawaited(subscription.cancel());
+    }
   }
 
   Future<String> _consumeSseStream(
@@ -672,18 +756,32 @@ class ExternalAIHttpClient {
     required ExternalAICancellationToken? cancellationToken,
     required String secretToRedact,
   }) async {
+    cancellationToken?.throwIfCancelled();
+
     final completer = Completer<String>();
     final fullText = StringBuffer();
+    var totalRawBytes = 0;
     var totalChars = 0;
     StreamSubscription<String>? subscription;
     Timer? idleTimer;
+    Timer? totalTimer;
 
     void finishError(Object error) {
       idleTimer?.cancel();
+      totalTimer?.cancel();
       if (!completer.isCompleted) {
         completer.completeError(error);
       }
       unawaited(subscription?.cancel());
+    }
+
+    void onCancel() {
+      finishError(
+        const ExternalAIException(
+          ExternalAIErrorCode.cancelled,
+          'Request cancelled by user.',
+        ),
+      );
     }
 
     void resetIdleTimer() {
@@ -699,16 +797,35 @@ class ExternalAIHttpClient {
     }
 
     resetIdleTimer();
-    cancellationToken?.addListener(() {
+    totalTimer = Timer(maxStreamDuration, () {
       finishError(
         const ExternalAIException(
-          ExternalAIErrorCode.cancelled,
-          'Request cancelled by user.',
+          ExternalAIErrorCode.timeout,
+          'Streaming response exceeded maximum duration.',
         ),
       );
     });
 
-    final lineStream = byteStream
+    final boundedByteStream = byteStream.transform(
+      StreamTransformer<List<int>, List<int>>.fromHandlers(
+        handleData: (chunk, sink) {
+          totalRawBytes += chunk.length;
+          if (totalRawBytes > _maxResponseBytes) {
+            sink.addError(
+              const ExternalAIException(
+                ExternalAIErrorCode.invalidResponse,
+                'Streaming response exceeded safe size limit.',
+              ),
+            );
+            sink.close();
+            return;
+          }
+          sink.add(chunk);
+        },
+      ),
+    );
+
+    final lineStream = boundedByteStream
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter());
 
@@ -725,6 +842,7 @@ class ExternalAIHttpClient {
         final data = trimmed.substring(5).trim();
         if (data == '[DONE]') {
           idleTimer?.cancel();
+          totalTimer?.cancel();
           if (!completer.isCompleted) {
             completer.complete(fullText.toString());
           }
@@ -732,50 +850,52 @@ class ExternalAIHttpClient {
           return;
         }
 
+        final dynamic decoded;
         try {
-          final dynamic decoded = jsonDecode(data);
-          if (decoded is Map<String, dynamic>) {
-            if (decoded['error'] != null) {
-              final safe = _extractSafeApiErrorMessage(
-                data,
-                secretToRedact: secretToRedact,
-              );
-              finishError(
-                ExternalAIException(
-                  ExternalAIErrorCode.httpError,
-                  safe ?? 'Provider returned a streaming error.',
-                ),
-              );
-              return;
-            }
-            final dynamic choices = decoded['choices'];
-            if (choices is List<dynamic> && choices.isNotEmpty) {
-              final dynamic first = choices.first;
-              if (first is Map<String, dynamic>) {
-                final dynamic delta = first['delta'];
-                if (delta is Map<String, dynamic> &&
-                    delta['content'] is String) {
-                  final textChunk = delta['content'] as String;
-                  if (textChunk.isNotEmpty) {
-                    totalChars += textChunk.length;
-                    if (totalChars > _maxResponseBytes) {
-                      finishError(
-                        const ExternalAIException(
-                          ExternalAIErrorCode.invalidResponse,
-                          'Streaming response exceeded safe size limit.',
-                        ),
-                      );
-                      return;
-                    }
-                    fullText.write(textChunk);
-                    onDelta?.call(textChunk);
+          decoded = jsonDecode(data);
+        } catch (_) {
+          // Ignore malformed SSE keepalive payloads without leaking raw bytes.
+          return;
+        }
+
+        if (decoded is Map<String, dynamic>) {
+          if (decoded['error'] != null) {
+            final safe = _extractSafeApiErrorMessage(
+              data,
+              secretToRedact: secretToRedact,
+            );
+            finishError(
+              ExternalAIException(
+                ExternalAIErrorCode.httpError,
+                safe ?? 'Provider returned a streaming error.',
+              ),
+            );
+            return;
+          }
+          final dynamic choices = decoded['choices'];
+          if (choices is List<dynamic> && choices.isNotEmpty) {
+            final dynamic first = choices.first;
+            if (first is Map<String, dynamic>) {
+              final dynamic delta = first['delta'];
+              if (delta is Map<String, dynamic> && delta['content'] is String) {
+                final textChunk = delta['content'] as String;
+                if (textChunk.isNotEmpty) {
+                  totalChars += textChunk.length;
+                  if (totalChars > _maxResponseBytes) {
+                    finishError(
+                      const ExternalAIException(
+                        ExternalAIErrorCode.invalidResponse,
+                        'Streaming response exceeded safe size limit.',
+                      ),
+                    );
+                    return;
                   }
+                  fullText.write(textChunk);
+                  onDelta?.call(textChunk);
                 }
               }
             }
           }
-        } catch (_) {
-          // Ignore malformed SSE comment/keepalive payloads without leaking raw bytes.
         }
       },
       onError: (Object error) {
@@ -786,6 +906,10 @@ class ExternalAIHttpClient {
               'Request cancelled by user.',
             ),
           );
+          return;
+        }
+        if (error is ExternalAIException) {
+          finishError(error);
           return;
         }
         finishError(
@@ -800,6 +924,7 @@ class ExternalAIHttpClient {
       },
       onDone: () {
         idleTimer?.cancel();
+        totalTimer?.cancel();
         if (!completer.isCompleted) {
           completer.complete(fullText.toString());
         }
@@ -807,6 +932,15 @@ class ExternalAIHttpClient {
       cancelOnError: true,
     );
 
-    return completer.future;
+    cancellationToken?.addListener(onCancel);
+
+    try {
+      return await completer.future;
+    } finally {
+      idleTimer?.cancel();
+      totalTimer.cancel();
+      cancellationToken?.removeListener(onCancel);
+      unawaited(subscription.cancel());
+    }
   }
 }
