@@ -1,5 +1,6 @@
 import 'package:appflowy/generated/locale_keys.g.dart';
 import 'package:appflowy/workspace/application/settings/ai/settings_ai_bloc.dart';
+import 'package:appflowy/workspace/presentation/settings/pages/setting_ai_view/external_ai/external_ai_setting.dart';
 import 'package:appflowy/workspace/presentation/settings/pages/setting_ai_view/local_ai_setting.dart';
 import 'package:appflowy/workspace/presentation/settings/pages/setting_ai_view/model_selection.dart';
 import 'package:appflowy/workspace/presentation/settings/shared/settings_body.dart';
@@ -34,6 +35,7 @@ class SettingsAIView extends StatelessWidget {
           const AIModelSelection(),
           const _AISearchToggle(value: false),
           const LocalAISetting(),
+          const ExternalAISetting(),
         ],
       ),
     );

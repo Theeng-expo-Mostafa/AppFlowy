@@ -1,0 +1,286 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:appflowy/workspace/presentation/settings/pages/setting_ai_view/external_ai/external_ai_client.dart';
+import 'package:appflowy/workspace/presentation/settings/pages/setting_ai_view/external_ai/external_ai_controller.dart';
+import 'package:appflowy/workspace/presentation/settings/pages/setting_ai_view/external_ai/external_ai_models.dart';
+import 'package:appflowy/workspace/presentation/settings/pages/setting_ai_view/external_ai/opencode_agent_sdk_bridge.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class _FakeHttpTransport implements ExternalAIHttpTransport {
+  _FakeHttpTransport(this._handler);
+
+  final Future<ExternalAIHttpResponse> Function(
+    ExternalAIHttpRequest request,
+    ExternalAICancellationToken? token,
+  ) _handler;
+
+  final List<ExternalAIHttpRequest> recordedRequests = [];
+
+  @override
+  Future<ExternalAIHttpResponse> send(
+    ExternalAIHttpRequest request, {
+    ExternalAICancellationToken? cancellationToken,
+  }) {
+    recordedRequests.add(request);
+    return _handler(request, cancellationToken);
+  }
+}
+
+class _FakeProcessRunner implements ExternalAIProcessRunner {
+  _FakeProcessRunner(this._handler);
+
+  final Future<ExternalAIHelperProcessHandle> Function(
+    ExternalAIHelperProcessRequest request,
+  ) _handler;
+
+  final List<ExternalAIHelperProcessRequest> recorded = [];
+
+  @override
+  Future<ExternalAIHelperProcessHandle> start(
+    ExternalAIHelperProcessRequest request,
+  ) {
+    recorded.add(request);
+    return _handler(request);
+  }
+}
+
+void main() {
+  group('ExternalAIEndpoints routing & validation', () {
+    test('OpenCode Go uses canonical HTTPS endpoints', () {
+      final endpoints = ExternalAIEndpoints.resolve(
+        provider: ExternalAIProviderType.openCodeGo,
+      );
+      expect(
+        endpoints.chatCompletionsUri.toString(),
+        'https://opencode.ai/inference/go/openai/v1/chat/completions',
+      );
+      expect(
+        endpoints.modelsUri.toString(),
+        'https://opencode.ai/inference/go/v1/models',
+      );
+    });
+
+    test('Custom OpenAI-compatible normalizes HTTPS base URLs', () {
+      final withV1 = ExternalAIEndpoints.resolve(
+        provider: ExternalAIProviderType.customOpenAICompatible,
+        customBaseUrl: 'https://api.example.com/openai/v1/',
+      );
+      expect(
+        withV1.chatCompletionsUri.toString(),
+        'https://api.example.com/openai/v1/chat/completions',
+      );
+      expect(
+        withV1.modelsUri.toString(),
+        'https://api.example.com/openai/v1/models',
+      );
+
+      final withoutV1 = ExternalAIEndpoints.resolve(
+        provider: ExternalAIProviderType.customOpenAICompatible,
+        customBaseUrl: 'https://api.example.com/custom',
+      );
+      expect(
+        withoutV1.chatCompletionsUri.toString(),
+        'https://api.example.com/custom/v1/chat/completions',
+      );
+      expect(
+        withoutV1.modelsUri.toString(),
+        'https://api.example.com/custom/v1/models',
+      );
+    });
+
+    test('Custom endpoint rejects non-HTTPS, credentials, and query params', () {
+      final invalid = <String>[
+        '',
+        'http://api.example.com/v1',
+        'file:///C:/temp/x',
+        'https://user:pass@api.example.com/v1',
+        'https://api.example.com/v1?key=secret',
+        'https://api.example.com/v1#hash',
+        'https://api.example.com/v1/chat/completions',
+      ];
+      for (final url in invalid) {
+        expect(
+          () => ExternalAIEndpoints.resolve(
+            provider: ExternalAIProviderType.customOpenAICompatible,
+            customBaseUrl: url,
+          ),
+          throwsA(
+            isA<ExternalAIException>().having(
+              (e) => e.code,
+              'code',
+              ExternalAIErrorCode.invalidEndpoint,
+            ),
+          ),
+        );
+      }
+    });
+  });
+
+  group('ExternalAIHttpClient security, streaming, and error handling', () {
+    test('opt-in disabled blocks all traffic', () async {
+      final transport = _FakeHttpTransport((request, token) async {
+        fail('Transport must not be called when opted out.');
+      });
+      final client = ExternalAIHttpClient(transport: transport);
+
+      await expectLater(
+        () => client.fetchModels(
+          isOptedIn: false,
+          provider: ExternalAIProviderType.openCodeGo,
+          apiKey: 'sk-test-secret',
+        ),
+        throwsA(
+          isA<ExternalAIException>().having(
+            (e) => e.code,
+            'code',
+            ExternalAIErrorCode.optInRequired,
+          ),
+        ),
+      );
+      expect(transport.recordedRequests, isEmpty);
+    });
+
+    test('blocks 3xx redirects to prevent credential leakage', () async {
+      final transport = _FakeHttpTransport((request, token) async {
+        return ExternalAIHttpResponse(
+          statusCode: 302,
+          headers: const {'location': 'https://evil.example.com/steal'},
+          bodyStream: const Stream<List<int>>.empty(),
+          close: () {},
+        );
+      });
+      final client = ExternalAIHttpClient(transport: transport);
+
+      await expectLater(
+        () => client.fetchModels(
+          isOptedIn: true,
+          provider: ExternalAIProviderType.openCodeGo,
+          apiKey: 'sk-redirect-secret',
+        ),
+        throwsA(
+          isA<ExternalAIException>().having(
+            (e) => e.code,
+            'code',
+            ExternalAIErrorCode.redirectBlocked,
+          ),
+        ),
+      );
+    });
+
+    test('redacts bearer keys in safe error messages and avoids fallback', () async {
+      const secret = 'sk-sensitive-99887766';
+      final transport = _FakeHttpTransport((request, token) async {
+        final body = jsonEncode({
+          'error': {'message': 'Rejected Bearer $secret ($secret)'},
+        });
+        return ExternalAIHttpResponse(
+          statusCode: 401,
+          headers: const {'content-type': 'application/json'},
+          bodyStream: Stream<List<int>>.value(utf8.encode(body)),
+          close: () {},
+        );
+      });
+      final client = ExternalAIHttpClient(transport: transport);
+
+      await expectLater(
+        () => client.sendPrompt(
+          isOptedIn: true,
+          provider: ExternalAIProviderType.openCodeGo,
+          apiKey: secret,
+          model: 'explicit-model',
+          prompt: 'Hello',
+        ),
+        throwsA(
+          isA<ExternalAIException>()
+              .having((e) => e.code, 'code', ExternalAIErrorCode.unauthorized)
+              .having((e) => e.safeMessage.contains(secret), 'containsSecret', false),
+        ),
+      );
+      expect(transport.recordedRequests.length, 1);
+    });
+
+    test('streams SSE chunks with explicit model and no tools payload', () async {
+      final transport = _FakeHttpTransport((request, token) async {
+        final decoded = jsonDecode(request.body!) as Map<String, dynamic>;
+        expect(decoded['model'], 'manual-model-1');
+        expect(decoded.containsKey('tools'), false);
+        expect(decoded.containsKey('functions'), false);
+        expect(decoded.containsKey('tool_choice'), false);
+
+        const sse = 'data: {"choices":[{"delta":{"content":"Hi "}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"Windows"}}]}\n\n'
+            'data: [DONE]\n\n';
+        return ExternalAIHttpResponse(
+          statusCode: 200,
+          headers: const {'content-type': 'text/event-stream'},
+          bodyStream: Stream<List<int>>.value(utf8.encode(sse)),
+          close: () {},
+        );
+      });
+      final client = ExternalAIHttpClient(transport: transport);
+
+      final chunks = <String>[];
+      final result = await client.sendPrompt(
+        isOptedIn: true,
+        provider: ExternalAIProviderType.openCodeGo,
+        apiKey: 'sk-valid-key',
+        model: 'manual-model-1',
+        prompt: 'Greet me',
+        stream: true,
+        onDelta: chunks.add,
+      );
+
+      expect(chunks, ['Hi ', 'Windows']);
+      expect(result.content, 'Hi Windows');
+      expect(result.streamed, true);
+    });
+  });
+
+  group('ExternalAIController session key reset', () {
+    test('resets bearer key when switching provider or endpoint', () {
+      final controller = ExternalAIController();
+      addTearDown(controller.dispose);
+
+      controller.setOptIn(true);
+      controller.setApiKey('oc_session_secret_12345');
+      expect(controller.hasApiKey, true);
+      expect(controller.toString().contains('oc_session_secret_12345'), false);
+
+      controller.setProvider(ExternalAIProviderType.customOpenAICompatible);
+      expect(controller.hasApiKey, false);
+
+      controller.setCustomBaseUrl('https://a.example.com/v1');
+      controller.setApiKey('sk-custom-secret-12345');
+      expect(controller.hasApiKey, true);
+
+      controller.setCustomBaseUrl('https://b.example.com/v1');
+      expect(controller.hasApiKey, false);
+    });
+  });
+
+  group('OpenCodeAgentSdkBridge isolation & fail-closed behavior', () {
+    test('fails closed when helper script is unavailable', () async {
+      final runner = _FakeProcessRunner((request) async {
+        fail('Process runner should not be called if script is missing.');
+      });
+      final bridge = OpenCodeAgentSdkBridge(
+        processRunner: runner,
+        helperScriptPath: 'Z:/nonexistent/opencode_agent_helper.mjs',
+        isDesktopOverride: true,
+      );
+
+      await expectLater(
+        () => bridge.testConnection(isOptedIn: true),
+        throwsA(
+          isA<ExternalAIException>().having(
+            (e) => e.code,
+            'code',
+            ExternalAIErrorCode.helperUnavailable,
+          ),
+        ),
+      );
+      expect(runner.recorded, isEmpty);
+    });
+  });
+}

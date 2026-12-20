@@ -1,0 +1,152 @@
+name: Windows External AI Manual Verification & Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_profile:
+        description: "Upstream cargo-make Windows profile"
+        required: true
+        default: "development-windows-x86"
+        type: choice
+        options:
+          - development-windows-x86
+          - production-windows-x86
+      run_windows_desktop_build:
+        description: "Run full Rust + Flutter Windows desktop build (no release/publish)"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FLUTTER_VERSION: "3.27.4"
+  RUST_TOOLCHAIN: "1.85.0"
+  CARGO_MAKE_VERSION: "0.37.18"
+  RUST_TARGET: "x86_64-pc-windows-msvc"
+
+jobs:
+  verify-external-ai-windows:
+    name: Verify External AI (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Check git whitespace and conflict markers
+        shell: pwsh
+        run: git diff --check
+
+      - name: Setup Node.js for isolated helper mock tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Node.js external AI & OpenCode helper mock tests
+        shell: pwsh
+        run: node --test tools/external_ai_opencode_helper/test/external_ai.test.mjs
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Enable Flutter Windows desktop
+        shell: pwsh
+        run: |
+          git config --system core.longpaths true
+          flutter config --enable-windows-desktop
+
+      - name: Resolve Flutter packages
+        working-directory: frontend/appflowy_flutter
+        shell: pwsh
+        run: flutter pub get
+
+      - name: Analyze External AI Dart sources
+        working-directory: frontend/appflowy_flutter
+        shell: pwsh
+        run: |
+          flutter analyze `
+            lib/workspace/presentation/settings/pages/setting_ai_view/settings_ai_view.dart `
+            lib/workspace/presentation/settings/pages/setting_ai_view/local_settings_ai_view.dart `
+            lib/workspace/presentation/settings/pages/setting_ai_view/external_ai `
+            test/unit_test/settings/external_ai_service_test.dart
+
+      - name: Run External AI Dart unit tests
+        working-directory: frontend/appflowy_flutter
+        shell: pwsh
+        run: flutter test test/unit_test/settings/external_ai_service_test.dart
+
+  build-windows-desktop-manual:
+    name: Build Windows Desktop (Manual, No Publish)
+    needs: [verify-external-ai-windows]
+    if: ${{ inputs.run_windows_desktop_build == true }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install Rust toolchain
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          target: ${{ env.RUST_TARGET }}
+          override: true
+          components: rustfmt
+          profile: minimal
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: windows-external-ai-manual
+          workspaces: |
+            frontend/rust-lib
+          cache-all-crates: true
+
+      - name: Install upstream prerequisites
+        working-directory: frontend
+        shell: pwsh
+        run: |
+          vcpkg integrate install
+          cargo install --force --locked --version ${{ env.CARGO_MAKE_VERSION }} cargo-make
+          cargo install --force --locked duckscript_cli
+
+      - name: Build Windows AppFlowy via upstream cargo-make profile
+        working-directory: frontend
+        shell: pwsh
+        run: |
+          git config --system core.longpaths true
+          flutter config --enable-windows-desktop
+          cargo make --profile ${{ inputs.build_profile }} appflowy
+
+      - name: Bundle external AI helper beside the executable
+        shell: pwsh
+        run: |
+          $apps = @(Get-ChildItem frontend/appflowy_flutter/build/windows/x64/runner -Recurse -Filter AppFlowy.exe)
+          if (!$apps.Count) { throw 'Windows executable missing' }
+          foreach ($app in $apps) {
+            $dest = Join-Path $app.DirectoryName 'tools/external_ai_opencode_helper'
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            Copy-Item tools/external_ai_opencode_helper/*.mjs $dest
+          }
+
+      - name: Upload non-published Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: appflowy-windows-external-ai-${{ inputs.build_profile }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            frontend/appflowy_flutter/build/windows/x64/runner/**
+            frontend/appflowy_flutter/product/**/windows/**
