@@ -521,7 +521,11 @@ class _ExternalAIPanelBody extends StatelessWidget {
         OutlinedButton(
           key: const Key('external_ai_test_connection_button'),
           onPressed: controller.isBusy ? null : controller.testConnection,
-          child: const Text('Test Connection'),
+          child: Text(
+            controller.provider == ExternalAIProviderType.openCodeAgentSdk
+                ? 'Test Local SDK Session'
+                : 'Test Connection',
+          ),
         ),
         Semantics(
           toggled: controller.streamEnabled,

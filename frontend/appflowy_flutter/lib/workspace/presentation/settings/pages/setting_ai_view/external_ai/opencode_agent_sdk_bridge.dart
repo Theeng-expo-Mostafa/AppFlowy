@@ -146,6 +146,7 @@ class OpenCodeAgentSdkBridge {
   }) async {
     final payload = <String, dynamic>{
       'action': 'health',
+      if (apiKey.trim().isNotEmpty) 'apiKey': apiKey.trim(),
       'optIn': isOptedIn,
       'allowTools': false,
       'allowWorkspaceAccess': false,
@@ -159,12 +160,17 @@ class OpenCodeAgentSdkBridge {
       cancellationToken: cancellationToken,
     );
 
-    final message = result['message'] is String
-        ? sanitizeExternalAIError(
-            result['message'] as String,
-            secretToRedact: apiKey,
-          )
-        : 'OpenCode Agent SDK helper is ready (isolated, tools disabled).';
+    if (result['ok'] != true ||
+        result['action'] != 'health' ||
+        result['localSessionVerified'] != true ||
+        result['inferenceExecuted'] != false) {
+      throw const ExternalAIException(
+        ExternalAIErrorCode.invalidResponse,
+        'The helper did not verify a local SDK session.',
+      );
+    }
+    const message =
+        'Local SDK session verified. The provider and key were not tested.';
 
     return ExternalAIConnectionResult(
       ok: true,
@@ -290,6 +296,12 @@ class OpenCodeAgentSdkBridge {
       );
     }
 
+    if (secretToRedact.trim().isEmpty) {
+      throw const ExternalAIException(
+        ExternalAIErrorCode.missingApiKey,
+        'Enter a Go session key.',
+      );
+    }
     final isolatedDir = await Directory.systemTemp.createTemp(
       'appflowy_opencode_isolated_',
     );
@@ -454,6 +466,7 @@ class OpenCodeAgentSdkBridge {
   ExternalAIErrorCode _mapHelperErrorCode(String rawCode) {
     return switch (rawCode) {
       'OPT_IN_REQUIRED' => ExternalAIErrorCode.optInRequired,
+      'MISSING_KEY' => ExternalAIErrorCode.missingApiKey,
       'MISSING_MODEL' => ExternalAIErrorCode.missingModel,
       'MISSING_PROMPT' => ExternalAIErrorCode.missingPrompt,
       'SDK_UNAVAILABLE' => ExternalAIErrorCode.sdkUnavailable,

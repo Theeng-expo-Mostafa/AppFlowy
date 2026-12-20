@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:appflowy/workspace/presentation/settings/pages/setting_ai_view/external_ai/external_ai_client.dart';
 import 'package:appflowy/workspace/presentation/settings/pages/setting_ai_view/external_ai/external_ai_controller.dart';
@@ -260,6 +261,54 @@ void main() {
   });
 
   group('OpenCodeAgentSdkBridge isolation & fail-closed behavior', () {
+    for (final verified in [true, false]) {
+      test('SDK health requires local session proof (verified=$verified)', () async {
+        final runner = _FakeProcessRunner((request) async {
+          final payload = jsonDecode(request.stdinPayload) as Map<String, dynamic>;
+          expect(payload['apiKey'], 'fixture-only');
+          expect(payload['action'], 'health');
+          expect(payload.containsKey('prompt'), isFalse);
+          expect(request.arguments.join(), isNot(contains('fixture-only')));
+          expect(request.environment.values, isNot(contains('fixture-only')));
+          return ExternalAIHelperProcessHandle(
+            stdoutLines: Stream.value(jsonEncode({
+              'type': 'result',
+              'ok': true,
+              if (verified) ...{
+                'action': 'health',
+                'localSessionVerified': true,
+                'inferenceExecuted': false,
+              },
+            })),
+            exitCode: Future.value(0),
+            kill: () {},
+          );
+        });
+        final bridge = OpenCodeAgentSdkBridge(
+          processRunner: runner,
+          helperScriptPath: Platform.resolvedExecutable,
+          isDesktopOverride: true,
+        );
+        final probe = bridge.testConnection(
+          isOptedIn: true,
+          apiKey: ' fixture-only ',
+        );
+        if (verified) {
+          expect((await probe).ok, isTrue);
+        } else {
+          await expectLater(
+            probe,
+            throwsA(isA<ExternalAIException>().having(
+              (e) => e.code,
+              'code',
+              ExternalAIErrorCode.invalidResponse,
+            )),
+          );
+        }
+        expect(runner.recorded, hasLength(1));
+      });
+    }
+
     test('fails closed when helper script is unavailable', () async {
       final runner = _FakeProcessRunner((request) async {
         fail('Process runner should not be called if script is missing.');

@@ -535,3 +535,346 @@ test('OpenCode helper SDK adapter: enforces explicit model, deny-all tools, no w
   assert.equal(sessionDeleted, true);
   assert.equal(serverClosed, true);
 });
+
+function mockLocalSdk(overrides = {}) {
+  const calls = {
+    createOpencode: [],
+    sessionCreate: [],
+    sessionDelete: [],
+    sessionPrompt: [],
+    sessionPromptStream: [],
+    serverClose: 0,
+  };
+  const sdkLoader = async () => ({
+    specifier: '@opencode-ai/sdk',
+    mod: {
+      createOpencode: async (opts) => {
+        calls.createOpencode.push(opts);
+        if (overrides.createOpencode) {
+          return overrides.createOpencode(opts, calls);
+        }
+        return {
+          client: {
+            session: {
+              create: async (args) => {
+                calls.sessionCreate.push(args);
+                if (overrides.sessionCreate) {
+                  return overrides.sessionCreate(args, calls);
+                }
+                return { data: { id: 'ses_local_probe_1' } };
+              },
+              delete: async (args) => {
+                calls.sessionDelete.push(args);
+                if (overrides.sessionDelete) {
+                  return overrides.sessionDelete(args, calls);
+                }
+                return { data: true };
+              },
+              prompt: async (args) => {
+                calls.sessionPrompt.push(args);
+                if (overrides.sessionPrompt) {
+                  return overrides.sessionPrompt(args, calls);
+                }
+                return { data: { parts: [{ type: 'text', text: 'ok' }] } };
+              },
+              promptStream: overrides.promptStream
+                ? async (args) => {
+                    calls.sessionPromptStream.push(args);
+                    return overrides.promptStream(args, calls);
+                  }
+                : undefined,
+            },
+            config: {
+              providers: async (args) => {
+                if (overrides.providers) {
+                  return overrides.providers(args, calls);
+                }
+                return {
+                  data: {
+                    providers: [
+                      { id: 'opencode-go', models: { 'glm-5': {} } },
+                    ],
+                  },
+                };
+              },
+            },
+          },
+          server: {
+            close: async () => {
+              calls.serverClose += 1;
+              if (overrides.serverClose) {
+                return overrides.serverClose(calls);
+              }
+            },
+          },
+        };
+      },
+    },
+  });
+  return { sdkLoader, calls };
+}
+
+test('sdk_status performs import-only check without key, handle, or session', async () => {
+  const { sdkLoader, calls } = mockLocalSdk();
+  const res = await handleHelperRequest(
+    { optIn: true, action: 'sdk_status' },
+    { sdkLoader },
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(res.action, 'sdk_status');
+  assert.equal(res.probe, 'import_only');
+  assert.equal(res.sdk, '@opencode-ai/sdk');
+  assert.equal(res.sdkLoaded, true);
+  assert.equal(res.localSessionVerified, false);
+  assert.equal(res.keyValidated, false);
+  assert.equal(res.providerValidated, false);
+  assert.equal(res.inferenceExecuted, false);
+  assert.equal(res.isolated, true);
+  assert.equal(res.toolsEnabled, false);
+  assert.equal(res.workspaceAccess, false);
+  assert.equal(res.fallbackAllowed, false);
+  assert.equal(calls.createOpencode.length, 0);
+  assert.equal(calls.sessionCreate.length, 0);
+  assert.equal(calls.sessionPrompt.length, 0);
+});
+
+test('health rejects missing or blank apiKey without starting isolated runtime', async () => {
+  const { sdkLoader, calls } = mockLocalSdk();
+
+  for (const apiKey of [undefined, '', '   ']) {
+    await assert.rejects(
+      () => handleHelperRequest({ optIn: true, action: 'health', apiKey }, { sdkLoader }),
+      (err) => err instanceof ExternalAIError && err.code === 'MISSING_KEY',
+    );
+  }
+  assert.equal(calls.createOpencode.length, 0);
+  assert.equal(calls.sessionCreate.length, 0);
+});
+
+test('health runs isolated local session probe, deletes session, closes server, and runs no inference', async () => {
+  const secret = 'go-session-secret-t06-ok';
+  const { sdkLoader, calls } = mockLocalSdk();
+
+  const res = await handleHelperRequest(
+    { optIn: true, action: 'health', apiKey: secret },
+    { sdkLoader },
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(res.action, 'health');
+  assert.equal(res.probe, 'local_session');
+  assert.equal(res.sdkLoaded, true);
+  assert.equal(res.localSessionVerified, true);
+  assert.equal(res.keyValidated, false);
+  assert.equal(res.providerValidated, false);
+  assert.equal(res.inferenceExecuted, false);
+  assert.equal(res.toolsEnabled, false);
+  assert.equal(res.workspaceAccess, false);
+  assert.equal(res.fallbackAllowed, false);
+  assert.equal(JSON.stringify(res).includes(secret), false);
+  assert.equal(calls.createOpencode.length, 1);
+  assert.equal(calls.createOpencode[0].hostname, '127.0.0.1');
+  assert.equal(calls.createOpencode[0].port, 0);
+  assert.equal(calls.createOpencode[0].config.permission['*'], 'deny');
+  assert.deepEqual(calls.createOpencode[0].config.tools, {});
+  assert.deepEqual(calls.createOpencode[0].config.mcp, {});
+  assert.deepEqual(calls.createOpencode[0].config.enabled_providers, ['opencode-go']);
+  assert.equal(calls.createOpencode[0].config.autoupdate, false);
+  assert.equal(calls.createOpencode[0].config.share, 'disabled');
+  assert.equal(calls.sessionCreate.length, 1);
+  assert.equal(calls.sessionPrompt.length, 0);
+  assert.equal(calls.sessionPromptStream.length, 0);
+  assert.deepEqual(calls.sessionDelete, [{ path: { id: 'ses_local_probe_1' } }]);
+  assert.equal(calls.serverClose, 1);
+});
+
+test('health rejects SDK error envelope, redacts raw secret, and cleans up session and server', async () => {
+  const secret = 'sk-go-topsecret-envelope-999';
+  const { sdkLoader, calls } = mockLocalSdk({
+    sessionCreate: async () => ({
+      data: { id: 'ses_err_cleanup' },
+      error: { message: `Local daemon rejected token ${secret}` },
+    }),
+  });
+
+  await assert.rejects(
+    () =>
+      handleHelperRequest(
+        { optIn: true, action: 'health', apiKey: `  ${secret}  ` },
+        { sdkLoader },
+      ),
+    (err) => {
+      assert.equal(err instanceof ExternalAIError, true);
+      assert.equal(err.code, 'HELPER_ERROR');
+      assert.equal(err.message.includes(secret), false);
+      assert.equal(err.safeMessage.includes(secret), false);
+      return true;
+    },
+  );
+  assert.deepEqual(calls.sessionDelete, [{ path: { id: 'ses_err_cleanup' } }]);
+  assert.equal(calls.serverClose, 1);
+});
+
+test('health rejects missing or blank session ID and closes server', async () => {
+  for (const badResp of [{}, { data: {} }, { data: { id: '   ' } }]) {
+    const { sdkLoader, calls } = mockLocalSdk({
+      sessionCreate: async () => badResp,
+    });
+    await assert.rejects(
+      () =>
+        handleHelperRequest(
+          { optIn: true, action: 'health', apiKey: 'go-key-missing-id' },
+          { sdkLoader },
+        ),
+      (err) => err instanceof ExternalAIError && err.code === 'HELPER_ERROR',
+    );
+    assert.equal(calls.sessionDelete.length, 0);
+    assert.equal(calls.serverClose, 1);
+  }
+});
+
+test('health sanitizes thrown createOpencode/session.create errors and closes server on delete failure', async () => {
+  const secret = 'sk-go-throw-secret-777';
+  const { sdkLoader: failingStartLoader } = mockLocalSdk({
+    createOpencode: async () => {
+      throw new Error(`Startup failed with ${secret}`);
+    },
+  });
+  await assert.rejects(
+    () =>
+      handleHelperRequest(
+        { optIn: true, action: 'health', apiKey: secret },
+        { sdkLoader: failingStartLoader },
+      ),
+    (err) => {
+      assert.equal(err instanceof ExternalAIError, true);
+      assert.equal(err.code, 'HELPER_ERROR');
+      assert.equal(err.message.includes(secret), false);
+      assert.equal(err.safeMessage.includes(secret), false);
+      return true;
+    },
+  );
+
+  const { sdkLoader: failingDeleteLoader, calls } = mockLocalSdk({
+    sessionDelete: async () => {
+      throw new Error('cleanup failure');
+    },
+  });
+  const res = await handleHelperRequest(
+    { optIn: true, action: 'health', apiKey: secret },
+    { sdkLoader: failingDeleteLoader },
+  );
+  assert.equal(res.ok, true);
+  assert.equal(calls.sessionDelete.length, 1);
+  assert.equal(calls.serverClose, 1);
+});
+
+test('health cleans up session and server on cancellation during session.create and handle startup', async () => {
+  const controller1 = new AbortController();
+  const { sdkLoader: loader1, calls: calls1 } = mockLocalSdk({
+    sessionCreate: async () => {
+      controller1.abort();
+      return { data: { id: 'ses_cancel_after_create' } };
+    },
+  });
+  await assert.rejects(
+    () =>
+      handleHelperRequest(
+        { optIn: true, action: 'health', apiKey: 'go-key-cancel-1' },
+        { sdkLoader: loader1, signal: controller1.signal },
+      ),
+    (err) => err instanceof ExternalAIError && err.code === 'CANCELLED',
+  );
+  assert.deepEqual(calls1.sessionDelete, [{ path: { id: 'ses_cancel_after_create' } }]);
+  assert.equal(calls1.serverClose, 1);
+
+  const controller2 = new AbortController();
+  const { sdkLoader: loader2, calls: calls2 } = mockLocalSdk({
+    createOpencode: async (_opts, c) => {
+      controller2.abort();
+      return {
+        client: {
+          session: {
+            create: async () => {
+              c.sessionCreate.push('unexpected');
+              return { data: { id: 'ses_should_not_run' } };
+            },
+            delete: async () => {
+              c.sessionDelete.push('unexpected');
+            },
+          },
+        },
+        server: {
+          close: async () => {
+            c.serverClose += 1;
+          },
+        },
+      };
+    },
+  });
+  await assert.rejects(
+    () =>
+      handleHelperRequest(
+        { optIn: true, action: 'health', apiKey: 'go-key-cancel-2' },
+        { sdkLoader: loader2, signal: controller2.signal },
+      ),
+    (err) => err instanceof ExternalAIError && err.code === 'CANCELLED',
+  );
+  assert.equal(calls2.sessionCreate.length, 0);
+  assert.equal(calls2.sessionDelete.length, 0);
+  assert.equal(calls2.serverClose, 1);
+});
+
+test('list_models and prompt remain compatible and reject SDK error envelopes without leaking secrets', async () => {
+  const secret = 'sk-go-prompt-list-secret-321';
+  const { sdkLoader, calls } = mockLocalSdk();
+
+  const listRes = await handleHelperRequest(
+    { optIn: true, action: 'list_models', apiKey: secret },
+    { sdkLoader },
+  );
+  assert.equal(listRes.ok, true);
+  assert.deepEqual(listRes.models, [{ id: 'opencode-go/glm-5' }]);
+
+  const promptRes = await handleHelperRequest(
+    {
+      optIn: true,
+      action: 'prompt',
+      apiKey: secret,
+      model: 'opencode-go/glm-5',
+      prompt: 'ping',
+      stream: false,
+    },
+    { sdkLoader },
+  );
+  assert.equal(promptRes.ok, true);
+  assert.equal(promptRes.content, 'ok');
+  assert.equal(calls.sessionDelete.length, 1);
+  assert.equal(calls.serverClose, 2);
+
+  const { sdkLoader: errPromptLoader, calls: errCalls } = mockLocalSdk({
+    sessionPrompt: async () => ({ error: `Upstream error for ${secret}` }),
+  });
+  await assert.rejects(
+    () =>
+      handleHelperRequest(
+        {
+          optIn: true,
+          action: 'prompt',
+          apiKey: secret,
+          model: 'opencode-go/glm-5',
+          prompt: 'ping',
+          stream: false,
+        },
+        { sdkLoader: errPromptLoader },
+      ),
+    (err) =>
+      err instanceof ExternalAIError &&
+      err.code === 'HELPER_ERROR' &&
+      !err.message.includes(secret) &&
+      !err.safeMessage.includes(secret),
+  );
+  assert.equal(errCalls.sessionDelete.length, 1);
+  assert.equal(errCalls.serverClose, 1);
+});

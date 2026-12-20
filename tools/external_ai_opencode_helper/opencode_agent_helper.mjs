@@ -73,7 +73,7 @@ export function validateHelperRequest(request) {
   }
 
   const action = String(request.action ?? '').trim();
-  if (!['health', 'list_models', 'prompt'].includes(action)) {
+  if (!['sdk_status', 'health', 'list_models', 'prompt'].includes(action)) {
     throw new ExternalAIError(
       'INVALID_REQUEST',
       'Unsupported helper action.',
@@ -165,9 +165,39 @@ function extractTextFromSdkPromptResult(result) {
   return textChunks.join('');
 }
 
+function assertNoSdkErrorEnvelope(response, message) {
+  if (response?.error || response?.data?.error || response?.data?.info?.error ||
+      response?.ok === false || response?.response?.ok === false) {
+    // SDK errors may contain request headers or the full document.
+    throw new ExternalAIError('HELPER_ERROR', message);
+  }
+}
+
+function extractSessionId(resp) {
+  const raw = resp?.data?.id ?? resp?.id;
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : null;
+}
+
+async function closeSdkInstance(instance) {
+  try {
+    if (typeof instance?.server?.close === 'function') {
+      await instance.server.close();
+    } else if (typeof instance?.close === 'function') {
+      await instance.close();
+    }
+  } catch {
+    // Best-effort isolated server cleanup.
+  }
+}
+
 async function createIsolatedSdkHandle(sdk, { apiKey, timeoutMs }) {
+
   const trimmedKey = String(apiKey ?? '').trim();
-  if (!trimmedKey) throw new ExternalAIError('MISSING_KEY','Enter a Go session key.');
+  if (!trimmedKey) throw new ExternalAIError('MISSING_KEY', 'Enter a Go session key.');
   const isolatedConfig = {
     permission: { ...DENY_ALL_PERMISSIONS },
     tools: {},
@@ -185,14 +215,25 @@ async function createIsolatedSdkHandle(sdk, { apiKey, timeoutMs }) {
       timeout: timeoutMs,
       config: isolatedConfig,
     });
+    try {
+      assertNoSdkErrorEnvelope(
+        instance,
+        'OpenCode SDK returned an error while starting isolated local runtime.',
+      );
+      if (!instance?.client) {
+        throw new ExternalAIError(
+          'HELPER_ERROR',
+          'OpenCode SDK did not return a client for the isolated local runtime.',
+        );
+      }
+    } catch (err) {
+      await closeSdkInstance(instance);
+      throw err;
+    }
     return {
       client: instance.client,
       close: async () => {
-        try {
-          await instance.server?.close?.();
-        } catch {
-          // Best-effort isolated server cleanup.
-        }
+        await closeSdkInstance(instance);
       },
     };
   }
@@ -248,27 +289,39 @@ export async function handleHelperRequest(
 
   const { specifier, mod: sdk } = await sdkLoader();
 
-  if (action === 'health') {
+  if (signal?.aborted) {
+    throw new ExternalAIError('CANCELLED', 'Request cancelled by user.');
+  }
+
+  if (action === 'sdk_status') {
     return {
       type: 'result',
       ok: true,
+      action: 'sdk_status',
+      probe: 'import_only',
       sdk: specifier,
+      sdkLoaded: true,
+      localSessionVerified: false,
+      keyValidated: false,
+      providerValidated: false,
+      inferenceExecuted: false,
       isolated: true,
       toolsEnabled: false,
       workspaceAccess: false,
       fallbackAllowed: false,
-      message: `OpenCode Agent SDK ready (${specifier}; isolated, no tools, no workspace access).`,
+      message: `OpenCode Agent SDK module loaded (${specifier}; import-only check, local isolated session and credentials not verified).`,
       models: [],
     };
   }
 
-  const handle = await createIsolatedSdkHandle(sdk, {
-    apiKey: secretToRedact,
-    timeoutMs,
-  });
-
+  let handle = null;
   let createdSessionId = null;
   try {
+    handle = await createIsolatedSdkHandle(sdk, {
+      apiKey: secretToRedact,
+      timeoutMs,
+    });
+
     if (signal?.aborted) {
       throw new ExternalAIError('CANCELLED', 'Request cancelled by user.');
     }
@@ -277,6 +330,10 @@ export async function handleHelperRequest(
       let models = [];
       if (typeof handle.client?.config?.providers === 'function') {
         const providersResp = await handle.client.config.providers({});
+        assertNoSdkErrorEnvelope(
+          providersResp,
+          'OpenCode SDK returned an error while listing providers.',
+        );
         const providers = providersResp?.data?.providers ?? providersResp?.providers ?? [];
         const collected = [];
         for (const p of providers) {
@@ -289,6 +346,10 @@ export async function handleHelperRequest(
         models = normalizeModelList(collected);
       } else if (typeof handle.client?.models?.list === 'function') {
         const resp = await handle.client.models.list({});
+        assertNoSdkErrorEnvelope(
+          resp,
+          'OpenCode SDK returned an error while listing models.',
+        );
         models = normalizeModelList(resp);
       }
       return {
@@ -298,18 +359,31 @@ export async function handleHelperRequest(
       };
     }
 
-    // action === 'prompt'
-    const modelSpec = parseExplicitModelSpec(request.model);
-    if (!modelSpec.providerID) modelSpec.providerID = 'opencode-go';
-    if (modelSpec.providerID !== 'opencode-go') {
-      throw new ExternalAIError('INVALID_PROVIDER','Choose an opencode-go model.');
+    const checking = action === 'health';
+    const modelSpec = checking ? null : parseExplicitModelSpec(request.model);
+    if (modelSpec && modelSpec.providerID && modelSpec.providerID !== 'opencode-go') {
+      throw new ExternalAIError('INVALID_PROVIDER', 'Choose an opencode-go model.');
+    }
+    if (typeof handle.client?.session?.create !== 'function') {
+      throw new ExternalAIError(
+        'HELPER_ERROR',
+        'OpenCode SDK client does not support isolated session creation.',
+      );
     }
     const sessionResp = await handle.client.session.create({
       body: {
-        title: 'AppFlowy External AI Isolated Prompt',
+        title: checking ? 'AppFlowy Local Probe' : 'AppFlowy External AI Isolated Prompt',
       },
+      ...(signal ? { signal } : {}),
     });
-    createdSessionId = sessionResp?.data?.id ?? sessionResp?.id ?? null;
+    createdSessionId = extractSessionId(sessionResp);
+    if (signal?.aborted) {
+      throw new ExternalAIError('CANCELLED', 'Request cancelled by user.');
+    }
+    assertNoSdkErrorEnvelope(
+      sessionResp,
+      'OpenCode SDK returned an error while creating an isolated session.',
+    );
     if (!createdSessionId) {
       throw new ExternalAIError(
         'HELPER_ERROR',
@@ -317,14 +391,28 @@ export async function handleHelperRequest(
       );
     }
 
-    if (signal?.aborted) {
-      throw new ExternalAIError('CANCELLED', 'Request cancelled by user.');
+    if (checking) {
+      return {
+        type: 'result',
+        ok: true,
+        action: 'health',
+        probe: 'local_session',
+        sdk: specifier,
+        sdkLoaded: true,
+        localSessionVerified: true,
+        keyValidated: false,
+        providerValidated: false,
+        inferenceExecuted: false,
+        toolsEnabled: false,
+        workspaceAccess: false,
+        fallbackAllowed: false,
+        message: 'Local SDK session created. No inference, key or provider validation performed.',
+        models: [],
+      };
     }
 
     const promptBody = {
-      model: modelSpec.providerID
-        ? { providerID: modelSpec.providerID, modelID: modelSpec.modelID }
-        : { modelID: modelSpec.modelID },
+      model: { providerID: 'opencode-go', modelID: modelSpec.modelID },
       tools: {},
       permission: { ...DENY_ALL_PERMISSIONS },
       noFallback: true,
@@ -345,6 +433,10 @@ export async function handleHelperRequest(
         if (signal?.aborted) {
           throw new ExternalAIError('CANCELLED', 'Request cancelled by user.');
         }
+        assertNoSdkErrorEnvelope(
+          chunk,
+          'OpenCode SDK returned an error while streaming prompt.',
+        );
         const delta =
           typeof chunk === 'string'
             ? chunk
@@ -364,6 +456,10 @@ export async function handleHelperRequest(
         body: promptBody,
         signal,
       });
+      assertNoSdkErrorEnvelope(
+        promptResp,
+        'OpenCode SDK returned an error while executing prompt.',
+      );
       content = extractTextFromSdkPromptResult(promptResp);
       if (content) {
         onDelta?.(content);
@@ -380,26 +476,24 @@ export async function handleHelperRequest(
       fallbackAllowed: false,
     };
   } catch (err) {
-    if (err instanceof ExternalAIError) {
-      throw new ExternalAIError(
-        err.code,
-        sanitizeErrorMessage(err.safeMessage, secretToRedact),
-        err.statusCode,
-      );
+    if (signal?.aborted) {
+      throw new ExternalAIError('CANCELLED', 'Request cancelled by user.');
     }
-    throw new ExternalAIError(
-      'HELPER_ERROR',
-      sanitizeErrorMessage(err?.message ?? String(err), secretToRedact),
-    );
+    if (err instanceof ExternalAIError) {
+      throw new ExternalAIError(err.code, sanitizeErrorMessage(err.safeMessage, secretToRedact.trim()), err.statusCode);
+    }
+    throw new ExternalAIError('HELPER_ERROR', 'OpenCode SDK operation failed.');
   } finally {
-    if (createdSessionId && typeof handle.client?.session?.delete === 'function') {
+    if (createdSessionId && typeof handle?.client?.session?.delete === 'function') {
       try {
         await handle.client.session.delete({ path: { id: createdSessionId } });
       } catch {
         // Best-effort cleanup of ephemeral session.
       }
     }
-    await handle.close();
+    if (handle) {
+      await handle.close();
+    }
   }
 }
 
@@ -460,7 +554,7 @@ async function runCli() {
     const code = err instanceof ExternalAIError ? err.code : 'HELPER_ERROR';
     const message = sanitizeErrorMessage(
       err instanceof ExternalAIError ? err.safeMessage : err?.message ?? String(err),
-      rawSecret,
+      rawSecret.trim(),
     );
     writeNdjson({ type: 'error', code, message });
     process.exitCode = 1;
